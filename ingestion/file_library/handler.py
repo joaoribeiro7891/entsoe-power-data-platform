@@ -1,5 +1,5 @@
 import requests, os, logging, re, time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import ClientError
 from requests.adapters import HTTPAdapter
@@ -31,7 +31,7 @@ SSM_USERNAME = "/entsoe/username"
 SSM_PASSWORD = "/entsoe/password"   # SecureString: stored encrypted
 WATERMARK_KEY = "state/file_library/watermark.txt"
 INITIAL_WATERMARK = "2026-10-31T00:00:00.000Z"  # first run only: a week before the start (2026-11-07) so it also picks up the installed capacity file, last updated 2026-11-01
-EARLIEST_UPDATE = "2015-01-01T00:00:00.000Z" # earliest possible update timestamp in the File Library (used to check if a folder exists)
+MAX_WINDOW_DAYS = 30  # the list API rejects updatedAt windows over 31 days (since 2026-11-20); longer windows are split
 
 # Retry strategy for temporary failures with exponential backoff
 http = requests.Session()
@@ -72,18 +72,18 @@ def get_token(username: str, password: str) -> str:
 
 
 
-def list_files(token: str, folder: str, updated_from: str, updated_to: str) -> list[dict]:
+def list_page(token: str, folder: str, updated_at: dict | None, page_size: int = MAX_IDS_PER_DOWNLOAD) -> list[dict]:
   """
-  Lists the files metadata for one dataset folder, newest first.
+  Lists the files metadata for one dataset folder, following pagination.
 
   Args:
     token: The OAuth access token from get_token().
     folder: The dataset folder, e.g. "ActualTotalLoad_6.1.A_r3".
-    updated_from: Start of the window (the watermark).
-    updated_to: End of the window (this run's start time).
+    updated_at: {"from": ..., "to": ...} (at most 31 days), or None for every file in the folder.
+    page_size: Files per request; with fewer than page_size files returned, the listing is complete.
 
   Returns:
-    The items from the response's itemList.
+    The items from the responses' itemList, newest first.
 
   Raises:
     requests.HTTPError: If File Library API rejects the request
@@ -93,9 +93,10 @@ def list_files(token: str, folder: str, updated_from: str, updated_to: str) -> l
     "topLevelFolder": TOP_LEVEL_FOLDER,
     "typeSpecificAttributeMap": {"path": f"/{TOP_LEVEL_FOLDER}/{folder}/"},
     "sorterList": [{"key": "lastUpdatedTimestamp", "ascending": False}],
-    "pageInfo": {"pageIndex": 0, "pageSize": MAX_IDS_PER_DOWNLOAD},
-    "updatedAt": {"from": updated_from, "to": updated_to}
+    "pageInfo": {"pageIndex": 0, "pageSize": page_size},
   }
+  if updated_at:
+    body["updatedAt"] = updated_at
 
   items = []
 
@@ -111,10 +112,65 @@ def list_files(token: str, folder: str, updated_from: str, updated_to: str) -> l
     page = response.json()["itemList"]
     items.extend(page)
 
-    if len(page) < MAX_IDS_PER_DOWNLOAD:
+    if len(page) < page_size:
       return items
 
     body["pageInfo"]["pageIndex"] += 1
+
+
+def list_files(token: str, folder: str, updated_from: str | None = None, updated_to: str | None = None) -> list[dict]:
+  """
+  Lists the files metadata for one dataset folder: the files updated in a window, or every file.
+
+  The API accepts windows of at most 31 days, so a longer window (e.g. after several failed runs)
+  is split into MAX_WINDOW_DAYS chunks.
+
+  Args:
+    token: The OAuth access token from get_token().
+    folder: The dataset folder, e.g. "ActualTotalLoad_6.1.A_r3".
+    updated_from: Start of the window (the watermark), or None with updated_to=None for every file.
+    updated_to: End of the window (this run's start time).
+
+  Returns:
+    The items, each file version once.
+
+  Raises:
+    requests.HTTPError: If File Library API rejects the request
+  """
+
+  if updated_from is None and updated_to is None:
+    return list_page(token, folder, None)
+
+  start = datetime.fromisoformat(updated_from.replace("Z", "+00:00"))
+  end = datetime.fromisoformat(updated_to.replace("Z", "+00:00"))
+
+  items, seen = [], set()
+  while start < end:
+    chunk_end = min(start + timedelta(days=MAX_WINDOW_DAYS), end)
+    window = {"from": start.strftime("%Y-%m-%dT%H:%M:%S.000Z"), "to": chunk_end.strftime("%Y-%m-%dT%H:%M:%S.000Z")}
+    for item in list_page(token, folder, window):
+      version = (item["fileId"], item["lastUpdatedTimestamp"])
+      if version not in seen:   # a file updated exactly on a chunk boundary could appear in two chunks
+        seen.add(version)
+        items.append(item)
+    start = chunk_end
+
+  return items
+
+
+def folder_exists(token: str, folder: str) -> bool:
+  """
+  Checks that a dataset folder exists: the API answers an unknown folder with an empty list, not an error.
+
+  Args:
+    token: The OAuth access token from get_token().
+    folder: The dataset folder, e.g. "ActualTotalLoad_6.1.A_r3".
+
+  Returns:
+    True if the folder has at least one file.
+  """
+
+  return len(list_page(token, folder, None, page_size=1)) > 0
 
 
 def download_file(token: str, file_id: str) -> bytes:
@@ -273,7 +329,7 @@ def exists_in_s3(bucket: str, key: str) -> bool:
     raise
 
 
-def process_folder(token: str, bucket: str, folder: str, updated_from: str, updated_to: str, months: tuple[str, str] | None = None) -> int:
+def process_folder(token: str, bucket: str, folder: str, updated_from: str | None, updated_to: str | None, months: tuple[str, str] | None = None) -> int:
   """
   Processes one dataset folder from the ENTSO-E File Library.
 
@@ -281,21 +337,18 @@ def process_folder(token: str, bucket: str, folder: str, updated_from: str, upda
     token: The OAuth access token from get_token().
     bucket: The S3 bucket name.
     folder: The dataset folder, e.g. "ActualTotalLoad_6.1.A_r3".
-    updated_from: Start of the window (see list_files).
+    updated_from: Start of the window (see list_files); None with updated_to=None lists every file (backfill).
     updated_to: End of the window (see list_files).
     months: Optional (first, last) data months to keep, e.g. ("2023_01", "2025_12"), both included. Used by the backfill.
   Returns:
     The number of files written to S3.
   Raises:
-    ValueError: If the folder does not exist in the File Library (api returns no errors for that).
-
-    Check by listing all files since the earliest possible update timestamp (EARLIEST_UPDATE) and if that returns no files, the folder does not exist.
+    ValueError: If the folder does not exist in the File Library (the API returns an empty list, not an error).
   """
 
   files = list_files(token, folder, updated_from, updated_to)
-  
 
-  if not files and not list_files(token, folder, EARLIEST_UPDATE, updated_to):  # check if the folder exists by listing all files since the earliest possible update
+  if not files and not folder_exists(token, folder):   # no new files is normal; a misspelled or removed folder is not
     raise ValueError(f"Folder {folder} does not exist in the File Library.")
 
   if months:
@@ -355,7 +408,7 @@ def lambda_handler(event: dict, context: object) -> dict:
     if backfill["folder"] not in DATASET_FOLDERS:
       raise ValueError(f"Unknown backfill folder {backfill['folder']}. Expected one of {DATASET_FOLDERS}.")
     folders = [backfill["folder"]]
-    window_start = EARLIEST_UPDATE                                    # any update time: the months filter picks the files
+    window_start = window_end = None                                  # no date window: list every file, the months filter picks them
     months = (backfill["months_from"], backfill["months_to"])
   else:
     folders = DATASET_FOLDERS
