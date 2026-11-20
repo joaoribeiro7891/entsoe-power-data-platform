@@ -8,6 +8,7 @@ CREATE OR REPLACE PROCEDURE ENTSOE.RAW.LOAD_FILE_LIBRARY()
 AS
 $$
 BEGIN
+    -- Only months from 2023 (and month=all): the E1 marts start in 2023. S3 keeps the full history for E2.
     -- energy_prices
     COPY INTO ENTSOE.RAW.ENERGY_PRICES (
         instance_code, date_time_utc, resolution_code, area_code, area_display_name,
@@ -24,7 +25,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/EnergyPrices_12.1.D_r3.1/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';   -- loading data from 2023, for E1. S3 keeps full history for E2.
 
     -- total_load
     COPY INTO ENTSOE.RAW.TOTAL_LOAD (
@@ -41,7 +43,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/ActualTotalLoad_6.1.A_r3/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';
 
     -- generation_per_type
     COPY INTO ENTSOE.RAW.GENERATION_PER_TYPE (
@@ -59,7 +62,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/AggregatedGenerationPerType_16.1.B_C_r3/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';
 
     -- generation_per_unit
     COPY INTO ENTSOE.RAW.GENERATION_PER_UNIT (
@@ -77,7 +81,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/ActualGenerationOutputPerGenerationUnit_16.1.A_r3/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';
 
     -- physical_flows
     COPY INTO ENTSOE.RAW.PHYSICAL_FLOWS (
@@ -95,7 +100,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/PhysicalFlows_12.1.G_r3/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';
 
     -- wind_solar_forecasts
     COPY INTO ENTSOE.RAW.WIND_SOLAR_FORECASTS (
@@ -114,7 +120,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/GenerationForecastsForWindAndSolar_14.1.D_r3/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';
 
     -- installed_capacity
     COPY INTO ENTSOE.RAW.INSTALLED_CAPACITY (
@@ -132,7 +139,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/InstalledGenerationCapacityAggregated_14.1.A_r3/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';
 
     -- unavailability
     COPY INTO ENTSOE.RAW.UNAVAILABILITY (
@@ -153,7 +161,8 @@ BEGIN
             )
         FROM @ENTSOE.RAW.FILE_LIBRARY_STAGE/UnavailabilityOfProductionAndGenerationUnits_15.1.A_B_C_D_r3.1/
     )
-    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV');
+    FILE_FORMAT = (FORMAT_NAME = 'ENTSOE.RAW.FILE_LIBRARY_TSV')
+    PATTERN = '.*month=(20(2[3-9]|[3-9][0-9])_[0-9]{2}|all)/.*';
 
     RETURN 'File Library load finished';
 END;
