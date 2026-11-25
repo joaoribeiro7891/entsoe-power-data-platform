@@ -246,3 +246,6 @@ transform/ci/fixtures/
 
 # dbt docs site, generated in CI
 transform/docs-site/
+
+# local sample data and output of the glue job
+lake/data/
