@@ -1,5 +1,7 @@
-import requests, os, logging, re, time
-from datetime import datetime, timedelta, timezone
+import requests, os, logging, re, time, csv, io, json
+from collections import Counter
+from datetime import datetime, time as clock, timedelta, timezone
+from zoneinfo import ZoneInfo
 import boto3
 from botocore.exceptions import ClientError
 from requests.adapters import HTTPAdapter
@@ -20,8 +22,27 @@ DATASET_FOLDERS = [
     "PhysicalFlows_12.1.G_r3",                                          # Physical Flows
     "GenerationForecastsForWindAndSolar_14.1.D_r3",                     # Generation Forecasts for Wind and Solar
     "InstalledGenerationCapacityAggregated_14.1.A_r3",                  # Installed Generation Capacity
-    "UnavailabilityOfProductionAndGenerationUnits_15.1.A_B_C_D_r3.1"    # Unavailability of Production and Generation Units
+    "UnavailabilityOfProductionAndGenerationUnits_15.1.A_B_C_D_r3.1",   # Unavailability of Production and Generation Units
+    "ImbalancePrices_17.1.G_r3.1",                                      # Imbalance Prices (collected from 2026-12-18)
 ]
+
+# ENTSO-E's own history of each value (Initial, Gate Closure and Latest). Only loaded through the backfill mode, not by the
+# daily run: the files are large, and the daily versions of the datasets above already hold the steps in between.
+VALUE_HISTORY_TOP_LEVEL_FOLDER = "TP_value_history"
+VALUE_HISTORY_FOLDERS = [
+    "ActualTotalLoad_6.1.A_ValueHistory_r3",                            # Actual Total Load
+    "AggregatedGenerationPerType_16.1.B_C_ValueHistory_r3",             # Generation Per Type
+]
+
+# Forecasts collected at 11:15 Brussels time, before the day-ahead auction closes at 12:00: what a participant knew when bidding.
+# The value is the column that must be filled in for tomorrow.
+PRE_AUCTION_FOLDERS = {
+    "DayAheadTotalLoadForecast_6.1.B_r3": "TotalLoad[MW]",                                      # Day-ahead Total Load Forecast
+    "GenerationForecastsForWindAndSolar_14.1.D_r3": "DayAheadGenerationForecast[MW]",           # Day-ahead Generation Forecasts for Wind and Solar
+}
+EXPORT_LOG = "Export_log_r3.csv"    # in the top-level folder: when ENTSO-E last exported each file
+MARKET_TIMEZONE = "Europe/Brussels"
+
 MAX_IDS_PER_DOWNLOAD = 100  # File Library API limit (https://transparencyplatform.zendesk.com/hc/en-us/articles/35960137882129-File-Library-Guide)
 DOWNLOAD_URL = "https://fms.tp.entsoe.eu/downloadFileContent"
 
@@ -72,6 +93,20 @@ def get_token(username: str, password: str) -> str:
 
 
 
+def top_level_folder(folder: str) -> str:
+  """
+  Returns the top-level folder that holds a dataset folder.
+
+  Args:
+    folder: The dataset folder, e.g. "ActualTotalLoad_6.1.A_r3".
+
+  Returns:
+    "TP_value_history" for the value history datasets, "TP_export" for all others.
+  """
+
+  return VALUE_HISTORY_TOP_LEVEL_FOLDER if folder in VALUE_HISTORY_FOLDERS else TOP_LEVEL_FOLDER
+
+
 def list_page(token: str, folder: str, updated_at: dict | None, page_size: int = MAX_IDS_PER_DOWNLOAD) -> list[dict]:
   """
   Lists the files metadata for one dataset folder, following pagination.
@@ -89,9 +124,10 @@ def list_page(token: str, folder: str, updated_at: dict | None, page_size: int =
     requests.HTTPError: If File Library API rejects the request
   """
 
+  top_level = top_level_folder(folder)
   body = {
-    "topLevelFolder": TOP_LEVEL_FOLDER,
-    "typeSpecificAttributeMap": {"path": f"/{TOP_LEVEL_FOLDER}/{folder}/"},
+    "topLevelFolder": top_level,
+    "typeSpecificAttributeMap": {"path": f"/{top_level}/{folder}/" if folder else f"/{top_level}/"},   # "" is the top-level folder itself
     "sorterList": [{"key": "lastUpdatedTimestamp", "ascending": False}],
     "pageInfo": {"pageIndex": 0, "pageSize": page_size},
   }
@@ -173,12 +209,13 @@ def folder_exists(token: str, folder: str) -> bool:
   return len(list_page(token, folder, None, page_size=1)) > 0
 
 
-def download_file(token: str, file_id: str) -> bytes:
+def download_file(token: str, folder: str, file_id: str) -> bytes:
   """
   Downloads a file from the ENTSO-E File Library.
 
   Args:
     token: The OAuth access token from get_token().
+    folder: The dataset folder the file belongs to.
     file_id: The file ID from list_files().
   
   Returns:
@@ -189,7 +226,7 @@ def download_file(token: str, file_id: str) -> bytes:
   """
   
   body = {
-    "topLevelFolder": TOP_LEVEL_FOLDER,
+    "topLevelFolder": top_level_folder(folder),
     "fileIdList": [file_id],
     "downloadAsZip": False
   }
@@ -361,7 +398,7 @@ def process_folder(token: str, bucket: str, folder: str, updated_from: str | Non
     key = build_key_for_s3(folder, item)
     if exists_in_s3(bucket, key):
       continue  # skip if already exists (duplicate)
-    content = download_file(token, item["fileId"])
+    content = download_file(token, folder, item["fileId"])
     if write_raw_to_s3(bucket, key, content):
       written += 1
 
@@ -385,6 +422,110 @@ def get_entsoe_credentials() -> tuple[str, str]:
 
 
 
+def hours_missing_tomorrow(contents: list[bytes], value_column: str, today: datetime, tomorrow: datetime, day_after: datetime) -> dict[str, float]:
+  """
+  Finds the zones that have a forecast for today but not (or not fully) for tomorrow.
+
+  Zones in Eastern Europe that publish by their own local day always miss the last 1 h of the Brussels day.
+
+  Args:
+    contents: The monthly files that cover today and tomorrow.
+    value_column: The forecast column, e.g. "TotalLoad[MW]".
+    today, tomorrow, day_after: The midnights, in UTC, where the market days start.
+
+  Returns:
+    The hours without a forecast for tomorrow per zone (and production type), e.g. {"BZN/CTA/CTY PT": 24.0}. Empty if nothing is missing.
+  """
+
+  seen_today = set()
+  minutes_tomorrow = Counter()
+
+  for content in contents:
+    for row in csv.DictReader(io.StringIO(content.decode("utf-8-sig")), delimiter="\t"):
+      if not row[value_column]:
+        continue
+      series = " ".join(filter(None, [row["AreaTypeCode"], row["AreaMapCode"], row.get("ProductionType")]))
+      start = datetime.fromisoformat(row["DateTime(UTC)"]).replace(tzinfo=timezone.utc)
+      if today <= start < tomorrow:
+        seen_today.add(series)
+      elif tomorrow <= start < day_after:
+        minutes_tomorrow[series] += int(row["ResolutionCode"][2:-1])   # "PT15M" -> 15
+
+  day_minutes = (day_after - tomorrow).total_seconds() / 60   # 23 or 25 hours when the clocks change
+  missing = {series: (day_minutes - minutes_tomorrow[series]) / 60 for series in sorted(seen_today)}
+  return {series: hours for series, hours in missing.items() if hours > 0}
+
+
+def collect_pre_auction(bucket: str) -> dict:
+  """
+  Collects the day-ahead forecasts as they are before the auction, plus the export log.
+
+  Files use the same keys as the daily run, so an unchanged file is never written twice, and the watermark is not touched.
+  Each run also writes one small JSON record with fetched_at, the file versions that were current at that time
+  (new to S3 or not) and the zones without a forecast for tomorrow.
+
+  Args:
+    bucket: The S3 bucket name.
+  Returns:
+    The record of the run.
+  Raises:
+    RuntimeError: If any folder or the export log fails. The record is still written.
+  """
+
+  fetched_at = datetime.now(timezone.utc)
+  market_tz = ZoneInfo(MARKET_TIMEZONE)
+  market_date = fetched_at.astimezone(market_tz).date()
+  today, tomorrow, day_after = [
+    datetime.combine(market_date + timedelta(days=n), clock(), market_tz).astimezone(timezone.utc) for n in range(3)
+  ]
+  months = {today.strftime("%Y_%m"), (day_after - timedelta(minutes=1)).strftime("%Y_%m")}   # two files around the turn of the month
+
+  record = {
+    "fetched_at": fetched_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "forecast_date": (market_date + timedelta(days=1)).isoformat(),
+    "files": [],
+    "hours_missing": {},
+    "failed": [],
+  }
+
+  username, password = get_entsoe_credentials()
+
+  def save(folder: str, item: dict) -> bytes:
+    content = download_file(token, folder, item["fileId"])
+    key = build_key_for_s3(folder, item)
+    record["files"].append({"key": key, "new": write_raw_to_s3(bucket, key, content)})
+    return content
+
+  for folder, value_column in PRE_AUCTION_FOLDERS.items():
+    try:
+      token = get_token(username, password)
+      items = [item for item in list_files(token, folder) if file_month(item["content"]["filename"]) in months]
+      if not items:
+        raise ValueError(f"No file for {sorted(months)} in {folder}.")
+      contents = [save(folder, item) for item in items]
+      record["hours_missing"][folder] = hours_missing_tomorrow(contents, value_column, today, tomorrow, day_after)
+    except Exception as e:
+      logging.exception(f"Folder {folder} failed to process: {e}")
+      record["failed"].append(folder)
+
+  try:
+    token = get_token(username, password)
+    log_item = next(item for item in list_files(token, "") if item["content"]["filename"] == EXPORT_LOG)
+    save("Export_log_r3", log_item)
+  except Exception as e:
+    logging.exception(f"{EXPORT_LOG} failed to process: {e}")
+    record["failed"].append(EXPORT_LOG)
+
+  record_key = f"raw/file_library_runs/pre_auction/fetched_at={fetched_at.strftime('%Y%m%dT%H%M%SZ')}/run.json"
+  write_raw_to_s3(bucket, record_key, json.dumps(record, indent=2).encode("utf-8"))
+  print(json.dumps(record))
+
+  if record["failed"]:
+    raise RuntimeError(f"Pre-auction collection failed for: {record['failed']}.")
+
+  return record
+
+
 def lambda_handler(event: dict, context: object) -> dict:
   """
   Copies files from the file library to S3 for every folder.
@@ -395,18 +536,29 @@ def lambda_handler(event: dict, context: object) -> dict:
   copies every file of that folder whose data month is in the range, whenever it was last updated,
   skips files already in S3, and leaves the watermark alone so the daily runs are not affected.
 
+  Pre-auction mode, scheduled at 11:15 Brussels time (see collect_pre_auction):
+    {"collection": "pre_auction"}
+
   Raises:
     RuntimeError: If any folder fails to process.
-    ValueError: If the backfill folder is not one of DATASET_FOLDERS.
+    ValueError: If the backfill folder is not one of DATASET_FOLDERS or VALUE_HISTORY_FOLDERS, or the collection is unknown.
   """
 
   bucket = os.environ["RAW_BUCKET"]
+
+  collection = event.get("collection")
+  if collection == "pre_auction":
+    return collect_pre_auction(bucket)
+  if collection:
+    raise ValueError(f"Unknown collection {collection}.")   # a typo in the schedule must not start a full daily run
+
   window_end = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")  # this run's start time, taken before listing so nothing updated mid-run is missed
 
   backfill = event.get("backfill")
   if backfill:
-    if backfill["folder"] not in DATASET_FOLDERS:
-      raise ValueError(f"Unknown backfill folder {backfill['folder']}. Expected one of {DATASET_FOLDERS}.")
+    allowed = DATASET_FOLDERS + VALUE_HISTORY_FOLDERS
+    if backfill["folder"] not in allowed:
+      raise ValueError(f"Unknown backfill folder {backfill['folder']}. Expected one of {allowed}.")
     folders = [backfill["folder"]]
     window_start = window_end = None                                  # no date window: list every file, the months filter picks them
     months = (backfill["months_from"], backfill["months_to"])

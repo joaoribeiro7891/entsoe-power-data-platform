@@ -1,0 +1,5 @@
+{
+  "Arn": "arn:aws:lambda:eu-west-1:<ACCOUNT_ID>:function:entsoe-file-library-ingest",
+  "RoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/entsoe-scheduler",
+  "Input": "{\"collection\": \"pre_auction\"}"
+}

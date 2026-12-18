@@ -73,6 +73,35 @@ aws lambda add-permission --function-name entsoe-file-library-ingest --statement
 aws events put-targets --rule entsoe-file-library-daily --targets "Id=lambda,Arn=arn:aws:lambda:eu-west-1:${AccountId}:function:entsoe-file-library-ingest" --region eu-west-1
 ```
 
+### Pre-auction schedule (11:15 Brussels time)
+
+A second run collects only the day-ahead forecasts (total load, and wind and solar) before the day-ahead auction closes at 12:00, so they can be compared with the values published later. It is the same Lambda, with `{"collection": "pre_auction"}` as input.
+
+This one uses EventBridge Scheduler instead of a rule, because rules only run in UTC and 11:15 has to follow the Brussels clock through summer time. The Scheduler calls the Lambda through its own role, which can only invoke this function.
+
+```powershell
+aws iam create-role --role-name entsoe-scheduler --assume-role-policy-document file://infra/iam/scheduler-trust.json
+aws iam put-role-policy --role-name entsoe-scheduler --policy-name invoke-ingest --policy-document file://infra/iam/scheduler-policy.json
+(Get-Content infra/pre-auction-schedule-target.json -Raw) -replace '<ACCOUNT_ID>', $AccountId | Set-Content "$env:TEMP\schedule-target.json" -Encoding ascii
+aws scheduler create-schedule --name entsoe-pre-auction --schedule-expression "cron(15 11 * * ? *)" --schedule-expression-timezone "Europe/Brussels" --flexible-time-window Mode=OFF --target "file://$env:TEMP\schedule-target.json" --region eu-west-1
+Remove-Item "$env:TEMP\schedule-target.json"
+```
+
+New file versions go to the same `raw/file_library/` paths as the daily run, together with the File Library export log. Each run also writes `raw/file_library_runs/pre_auction/fetched_at=<time>/run.json`: the file versions that were current at that time, and the zones that had no forecast for the next day yet. The alarm below covers this run too.
+
+### Value history schedule (monthly)
+
+ENTSO-E also publishes its own history of each value (`TP_value_history`): the initial value, the one at gate closure and the latest one. These files are large and the daily run already keeps the steps in between, so they are collected once a month, on day 3 at 08:00 UTC, with the backfill mode: it skips file versions already in S3 and leaves the watermark alone.
+
+```powershell
+$Folders = @{ "entsoe-value-history-load" = "ActualTotalLoad_6.1.A_ValueHistory_r3"; "entsoe-value-history-generation" = "AggregatedGenerationPerType_16.1.B_C_ValueHistory_r3" }
+foreach ($Name in $Folders.Keys) {
+  (Get-Content infra/value-history-schedule-target.json -Raw) -replace '<ACCOUNT_ID>', $AccountId -replace '<FOLDER>', $Folders[$Name] | Set-Content "$env:TEMP\schedule-target.json" -Encoding ascii
+  aws scheduler create-schedule --name $Name --schedule-expression "cron(0 8 3 * ? *)" --schedule-expression-timezone "UTC" --flexible-time-window Mode=OFF --target "file://$env:TEMP\schedule-target.json" --region eu-west-1
+}
+Remove-Item "$env:TEMP\schedule-target.json"
+```
+
 ## 6. Failure alarm
 
 A failed run (an error raised by the handler, a timeout or running out of memory) increases the Lambda's `Errors` metric. The alarm emails you when there's at least one error in an hour. Hours without any run don't count as failures.

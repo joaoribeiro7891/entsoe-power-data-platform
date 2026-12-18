@@ -13,7 +13,7 @@ $ErrorActionPreference = "Stop"
 $FunctionName = "entsoe-file-library-ingest"
 $Region = "eu-west-1"
 $PythonVersion = "3.13"   # must match the Lambda runtime (python3.13)
-$Requests = "requests==2.34.2"   # pinned so every build packages the same library versions
+$Packages = "requests==2.34.2", "tzdata==2026.6"   # pinned so every build packages the same library versions; tzdata: the time zones zoneinfo reads
 
 $here = $PSScriptRoot
 $build = Join-Path $here "build"
@@ -27,8 +27,8 @@ function Assert-Success($step) {
 #    charset_normalizer ships compiled code, so Windows versions would fail there).
 #    boto3 is left out: the Lambda runtime already includes it.
 if (Test-Path $build) { Remove-Item $build -Recurse -Force }
-uv pip install $Requests --target $build --python-platform x86_64-manylinux2014 --python-version $PythonVersion --only-binary :all:
-Assert-Success "Installing $Requests"
+uv pip install $Packages --target $build --python-platform x86_64-manylinux2014 --python-version $PythonVersion --only-binary :all:
+Assert-Success "Installing $Packages"
 
 # 2. The handler next to its libraries
 Copy-Item (Join-Path $here "handler.py") $build
