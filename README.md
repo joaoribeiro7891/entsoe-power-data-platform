@@ -1,146 +1,50 @@
-# entsoe-power-data-platform
+# ENTSO-E Power Data Platform
 
-Batch data platform for ENTSO-E electricity market data for Portugal and Spain: AWS ingestion, a Snowflake warehouse modelled with dbt, and the full revision history of every source file.
+## Goal
 
-## Architecture
+The goal of this project is to generate important insights about the European electricity market, using the data written in the ENTSO-E Transparency Platform (TP) by answering the following investigation question:
 
-```
-ENTSO-E File Library (API)
-   │  06:00 UTC daily: Lambda copies new and corrected files (CloudWatch alarm → SNS email on failure)
-   ▼
-S3  raw/file_library/<dataset>/month=<yyyy_mm>/updated_at=<ts>/<file>.csv   (immutable, versioned)
-   │  07:00 UTC daily: Snowflake task runs COPY INTO via a storage integration (failure → same SNS topic)
-   ▼
-Snowflake  RAW      one table per dataset, every revision, all columns VARCHAR
-   │  dbt
-   ▼
-           STAGING  latest revision per slot, typed (views)
-           MARTS    star schema + business-question marts (tables)
-```
+> **_How reliable is the ENTSO-E energy data in the TP for Portugal and Spain at any given time?_**
+>
+> To get more clarity on what “reliable” means, the question could be sectioned in multiple smaller questions:
+>
+> - How much can we trust it to give us a realistic picture of the country's energy profile at any given time? In other words, when is the data actually final, free from future revisions?
+> - What is the magnitude of the differences observed over time?
+> - How does the data in the TP differ from other platforms that publish similar data?
+> - What are some possible explanations for these discrepancies?
 
-The File Library keeps only the current version of each file. History exists only because the Lambda snapshots every new version; a correction published and overwritten between two daily runs is not captured.
+**Scope:** the pipeline and the revision dashboard cover every country in the TP; the in-depth analysis, including the comparison with national sources (REN for Portugal, REE for Spain) and the possible explanations, covers Portugal and Spain only. They share a market and an interconnection, yet, in the first month analysed, one of them revised almost every hour of load and generation while the other had none.
 
-Setup and operations: [infra/README.md](infra/README.md). Model documentation and lineage: [dbt docs](https://joaoribeiro7891.github.io/entsoe-power-data-platform/).
+This also serves as a personal data engineering/analytics project for my portfolio, hence the detailed explanations about the decisions made over the course of the project, which may be used for a case study. It also contains detailed step by step instructions if you wish to replicate these steps yourself.
 
-## Data
+If you have any suggestions towards the improvement of this project in some capacity, feel free to do a PR or interact with me directly over Discord: jribeiro179
 
-| Dataset (ENTSO-E) | Scope in the marts |
-|---|---|
-| Day-ahead prices (12.1.D) | PT, ES |
-| Actual total load (6.1.A) | PT, ES |
-| Actual generation per production type (16.1.B/C) | PT, ES |
-| Cross-border physical flows (12.1.G) | flows to and from PT and ES |
+You can visit the final dashboard and my insights directly on this public streamlit application: `(TO BE UPDATED WITH THE ACTUAL LINK)`
 
-Four more datasets (generation per unit, wind and solar forecasts, installed capacity, unavailability) are ingested into S3 and RAW for later work. Marts cover 2023 onwards; the 2023–2025 history was backfilled once, and daily runs add new and corrected files.
+## Context
 
-## Model
+### About ENTSO-E
 
-### Grain of the facts
+ENTSO-E stands for European Network of Transmission System Operators for Electricity and represents 40 electricity transmission system operators (TSOs) from 36 countries across Europe ([Member Companies](https://web.archive.org/web/20240305080147/https://www.entsoe.eu/about/inside-entsoe/members/)).
 
-One row per time slot after keeping the **latest revision** (newest `updated_at`). All times are UTC.
+As of 14 June 2013, it is mandatory for EU members data providers and owners to submit “_fundamental information related to electricity generation, load, transmission and balancing for publication through the ENTSO-E Transparency Platform_”, according to the Regulation (EU) No 543/2013 ([Electricity Market Transparency](https://www.entsoe.eu/data/transparency-platform/)). The Transparency Platform was launched on 5 January 2015 and it contains data from that year up until the current day, with new submissions and revisions happening every day. Historical data ranging from 2011 to 2014 is also available to download. However, since it was not mandatory to do the publication at that time and the data was only voluntarily published by some TSOs, it’s not going to be considered in the scope of this project.
 
-| Fact | One row per | Measures |
-|---|---|---|
-| `fact_price` | area, time slot, resolution | day-ahead price (EUR/MWh) |
-| `fact_load` | area, time slot, resolution | actual total load (MW) |
-| `fact_generation_type` | area, time slot, resolution, production type | actual generation, actual consumption (MW) |
-| `fact_flow` | out area, in area, time slot, resolution | physical flow (MW) |
+The table below lists the 8 categories of the TP, a brief description of each, the datasets they contain (which ENTSO-E calls data items) and the datasets included in and left out of this project, each with its justification. Detailed definitions can be found in [Knowledge base – Transparency Platform](https://transparencyplatform.zendesk.com/hc/en-us/categories/12818231533716-Knowledge-base).
 
-- **Resolution is part of the grain.** Day-ahead prices moved from 60 to 15 minutes with delivery day 2025-10-01; PT–ES flows on 2025-05-24. PT load is hourly, ES load quarter-hourly.
-- **`fact_price` holds day-ahead prices only.** Spain also publishes intraday auction prices (IDA 1–3) for the same slots since September 2025; they stay in staging.
-- **Flows have a direction** and are never negative.
-- **Consumption in generation** is mostly pumped storage pumping.
+<table>
+<tr><th>Category</th><th>Description</th><th>Datasets</th><th>Datasets Included</th><th>Datasets Left out</th></tr>
+<tr><td><i>Market</i></td><td>Information about purchases and sales of energy (prices) as well as the interlinked capacity in between zones.</td><td>&nbsp;&nbsp;• Continuous Allocations and Continuous Allocations - OC Evolution;<br>&nbsp;&nbsp;• Flow-based Allocations;<br>&nbsp;&nbsp;• Implicit Allocations - Intraday &amp; Day-ahead and Explicit Allocations;<br>&nbsp;&nbsp;• Total Nominated Capacity;<br>&nbsp;&nbsp;• Explicit Allocations - AAC;<br>&nbsp;&nbsp;• Energy Prices;<br>&nbsp;&nbsp;• Flow-based Allocations - Congestion Income and Implicit Allocations - Congestion Income.</td><td>&nbsp;&nbsp;• <b>Energy Prices</b> (control): the most widely used dataset in the TP, and it can be checked against an external source (OMIE). It runs through the same revision-tracking pipeline as generation and load, so any revision found in prices points to a pipeline bug.</td><td>&nbsp;&nbsp;• <b>All other Market datasets</b>: they are market results (cross-zonal capacity allocated, and the commercial exchanges and net positions that clear in each auction). Once the auction clears, the values are final: I measured 0 revisions for PT and ES day-ahead prices across the November 2026 deliveries. Measuring revisions here adds nothing, and one control dataset is enough. A country's actual imports and exports are measured in Cross-Border Physical Flows (Transmission).</td></tr>
+<tr><td><i>Load</i></td><td>Total electricity load per bidding zone (Generation + Imports - Exports - Energy used for Storage, including grid losses), both actual and forecast at different horizons.</td><td>&nbsp;&nbsp;• Total load - Day-ahead/Actual<br>&nbsp;&nbsp;• Total Load Week / Month / Year-ahead<br>&nbsp;&nbsp;• Year-ahead Forecast Margin</td><td>&nbsp;&nbsp;• <b>Total Load Actual</b> (core): it is revised heavily (in PT, every hour of the November 2026 deliveries changed after first publication). Since it is mostly computed from other values rather than metered, its revisions are expected to follow those of generation.<br>&nbsp;&nbsp;• <b>Total Load Day-ahead forecast</b>: kept for a different reliability check: is the value on the platform today the same one market participants had before the day-ahead auction closed (12:00 CET)? If not, anyone backtesting a model on TP data uses information that did not exist at the time (point-in-time leakage).</td><td>&nbsp;&nbsp;• <b>Week, Month and Year-ahead forecasts</b>: they measure forecast accuracy by horizon, a different question, and are published too rarely to measure revisions in a short period.<br>&nbsp;&nbsp;• <b>Year-ahead Forecast Margin</b>: an adequacy indicator (one value per year), not a load measure.</td></tr>
+<tr><td><i>Generation</i></td><td>Electricity generation per bidding zone, actual and forecast, broken down by production type or by generation unit, plus installed capacity and hydro reservoir levels.</td><td>&nbsp;&nbsp;• Installed Capacity per Production Type and Installed Capacity per Production Unit;<br>&nbsp;&nbsp;• Generation Forecast - Day Ahead and Generation Forecast for Wind &amp; Solar;<br>&nbsp;&nbsp;• Actual Generation Output per Generation Unit and Actual Generation per Production Type;<br>&nbsp;&nbsp;• Water Reservoirs and Hydro Storage Plants.</td><td>&nbsp;&nbsp;• <b>Actual Generation per Production Type</b> (core): in PT most hours are revised after first publication, mainly wind and solar.<br>&nbsp;&nbsp;• <b>Installed Capacity per Production Type</b> (reference only): not analysed for revisions; used as a plausibility bound (generation above installed capacity flags a data problem). Because it is published once a year and solar capacity grows during the year, a breach is treated as a warning, not an error.<br>&nbsp;&nbsp;• <b>Generation Forecast for Wind &amp; Solar Day-ahead</b> (collected, analysis left for a next step): collected before the day-ahead auction closes, for the same point-in-time check as the load forecast; the method is first proven on load.</td><td>&nbsp;&nbsp;• <b>Actual Generation Output per Generation Unit</b> (still collected): only covers units of 100 MW or more, does not add up to the per-type totals and, in PT, contains no wind or solar, where the revisions are.<br>&nbsp;&nbsp;• <b>Installed Capacity per Production Unit</b>: the per-type totals are enough for the plausibility bound.<br>&nbsp;&nbsp;• <b>Generation Forecast Day-ahead, aggregated</b>: repeats the load forecast check with less value.<br>&nbsp;&nbsp;• <b>Water Reservoirs and Hydro Storage Plants</b>: a weekly aggregate unrelated to the question.</td></tr>
+<tr><td><i>Transmission</i></td><td>Information about the cross-border transmission grid: technical capacity offered between zones, scheduled and physical exchanges, and the actions and costs of managing congestion.</td><td>&nbsp;&nbsp;• DC Ramping Restrictions, Developments and CNE;<br>&nbsp;&nbsp;• Forecast Transfer Capacities;<br>&nbsp;&nbsp;• Cross-border Capacity of DC Links - Intraday Transfer Limits;<br>&nbsp;&nbsp;• Scheduled Commercial Exchange;<br>&nbsp;&nbsp;• Cross-Border Physical Flows;<br>&nbsp;&nbsp;• Redispatching Cross-border and Redispatching Internal;<br>&nbsp;&nbsp;• Countertrading;<br>&nbsp;&nbsp;• Cost of Congestion Management.</td><td>&nbsp;&nbsp;• <b>Cross-Border Physical Flows</b>: the energy that actually crossed each interconnection, measured rather than scheduled, and collected daily since 7 November 2026. Since load equals generation plus imports minus exports, it allows a consistency check: are load revisions explained by generation revisions alone, or do physical flows change too?</td><td>&nbsp;&nbsp;• <b>DC Ramping Restrictions, Developments and CNE</b> and <b>Cross-border Capacity of DC Links - Intraday Transfer Limits</b>: limits of DC links and critical network elements used in flow-based capacity calculation. The PT-ES border is AC, so there is no data for the core scope.<br>&nbsp;&nbsp;• <b>Forecast Transfer Capacities</b>: technical capacity offered between zones, not energy.<br>&nbsp;&nbsp;• <b>Scheduled Commercial Exchange</b>: a market result, final once the auction clears, as explained under Market.<br>&nbsp;&nbsp;• <b>Redispatching Cross-border and Internal</b>, <b>Countertrading</b> and <b>Cost of Congestion Management</b>: TSO actions to relieve congestion and their costs; they describe grid operation, not a country's energy profile.</td></tr>
+<tr><td><i>Outages</i></td><td>Notices and events about assets that are out of service: generation units, consumption units, transmission and offshore grid, plus fall-back procedures when a market process fails.</td><td>&nbsp;&nbsp;• Fall-backs;<br>&nbsp;&nbsp;• Aggregated Unavailability of Consumption Units;<br>&nbsp;&nbsp;• Unavailability in Transmission Grid, Unavailability of Offshore Grid and Unavailability of Production and Generation Units.</td><td>None.</td><td>&nbsp;&nbsp;• <b>Unavailability of Production and Generation Units</b> (still collected, next project): a reliability question in its own right, deliberately postponed. The notices carry their own version history, and they could be checked against Actual Generation Output per Generation Unit (did a unit announced as unavailable actually produce?). That needs two more datasets in the pipeline, a mapping between production and generation units, a time-range join and handling of partial outages.<br>&nbsp;&nbsp;• <b>Fall-backs</b>: rare events when a market process fails, not a time series.<br>&nbsp;&nbsp;• <b>Aggregated Unavailability of Consumption Units</b>, <b>Unavailability in Transmission Grid</b> and <b>Unavailability of Offshore Grid</b>: events about consumption and the grid, not the energy profile being measured; offshore grid barely applies to PT.</td></tr>
+<tr><td><i>Balancing</i></td><td>What the TSOs do in real time to keep supply and demand equal after the market closes: balancing energy and reserves, their prices and costs, imbalances and the rules behind them.</td><td>&nbsp;&nbsp;• <i><b>Energy</b></i> (Balancing Energy bids, Elastic Demands, Prices of Activated Balancing Energy &amp; aFRR CBMPs, Aggregated Balancing Energy Bids, Changes to Bid Availability, Netted and Exchanged Volumes per Border and Exchanged Volumes);<br>&nbsp;&nbsp;• <i><b>Rules &amp; Reports</b></i> (Terms &amp; Conditions, Approved Methodologies, Information on Conversion into Standard Products, Common Annual Report, Algorithm);<br>&nbsp;&nbsp;• <i><b>Financial Balances</b></i> (Financial Expenses and Income);<br>&nbsp;&nbsp;• <i><b>Capacity</b></i> (Volumes and Prices of the Contracted Balancing Reserves, Procured Capacity, Sharing of FCR between Synchronous Areas, Actual Capacities and Outlook on FRR and RR, Exchanged Reserve Capacity, FCR Amount and Shares)<br>&nbsp;&nbsp;• <i><b>Imbalance</b></i> (Imbalance Netting, Current Balancing State, Imbalance);<br>&nbsp;&nbsp;• <i><b>Cross-border</b></i> (Sharing of RR and FRR, Allocation and Use of Cross-zonal Capacity, Permanent Limitations to Cross-border Capacity on HVDC Lines, Balancing Border Capacity Limitations);</td><td>None.</td><td>&nbsp;&nbsp;• <b>Imbalance Prices</b> (collected from 18 December 2026, next step): the price charged to parties whose actual position differed from their schedule. It is computed by the TSO after the fact and goes through settlement, so it is revised; a published study found revisions in ES and AT imbalance prices. Revisions happen over weeks, and the version history only starts on the first collection day, too short for this analysis. Comparing PT and ES against that study is the next step.<br>&nbsp;&nbsp;• <b>Energy</b>: bid-level balancing energy data, very large and not a country-level series.<br>&nbsp;&nbsp;• <b>Rules &amp; Reports</b>: documents, not data.<br>&nbsp;&nbsp;• <b>Financial Balances</b>: monthly TSO expenses and income.<br>&nbsp;&nbsp;• <b>Capacity</b> and <b>Cross-border</b>: reserves and balancing capacity procured or shared, auction results final once cleared, as explained under Market.<br>&nbsp;&nbsp;• <b>Imbalance Netting</b>, <b>Current Balancing State</b> and <b>Total Imbalance Volumes</b>: operational detail beyond the scope of the core series.</td></tr>
+<tr><td><i>Operations</i></td><td>Agreements and rules for operating the synchronous areas and load-frequency control blocks, and the results of the criteria behind them.</td><td>&nbsp;&nbsp;• Synchronous Area Agreements<br>&nbsp;&nbsp;• LFC Block Agreements<br>&nbsp;&nbsp;• Results of the Criteria Application Process</td><td>None.</td><td>&nbsp;&nbsp;• <b>All Operations datasets</b>: agreements and reports between TSOs, published as documents, not time series about a country's generation or consumption.</td></tr>
+<tr><td><i>OMI (Other Market Information)</i></td><td>Messages published by market participants about events that may affect the market (message ID, event start and stop, participant, area).</td><td>&nbsp;&nbsp;• Other Market Information messages</td><td>None.</td><td>&nbsp;&nbsp;• <b>Other Market Information messages</b>: event messages, not time series; no messages were shown when the category was checked on 17 December 2026.</td></tr>
+</table>
 
-### Dimensions
+## Architecture decisions
 
-| Dimension | Key | Notes |
-|---|---|---|
-| `dim_area` | `area_code` | Union of areas across all four datasets; role-playing in `fact_flow` (out and in area). |
-| `dim_area_history` | `area_code`, `valid_from` | SCD Type 2 of the price resolution, derived from the facts (gaps and islands), so past versions have real dates and future changes add rows on the next build. |
-| `dim_production_type` | `production_type` | Category and renewable flag from a seed. Pumped storage, nuclear, waste and "Other" are not counted as renewable. |
-| `dim_datetime` | `datetime_utc` (15 min) | Local date and hour in Lisbon and Madrid. DST days have 23 or 25 local hours. Ends 2026-12-31. |
+The decisions behind the architecture are recorded as ADRs (Architecture Decision Records) in [`docs/adr`](docs/adr). Each one states the context, the decision, the alternatives considered and the consequences.
 
-### Business-question marts
-
-| Mart | Grain |
-|---|---|
-| `price_profile_by_year` | area, year, local hour (each country on its own clock) |
-| `hourly_balance` | area, UTC hour: load, generation, renewable generation, pumping (MWh), net imports, renewable shares |
-| `pt_es_interconnection` | UTC hour: flow in each direction, both prices, price difference, price-split flag |
-
-Energy is computed as MW × slot length, so hourly and quarter-hourly data aggregate together. Shares over a period are `sum / sum`, not averages of hourly shares.
-
-### Incremental and freshness
-
-- `fact_price` is incremental: it filters on the revision timestamp (`updated_at`) and merges on the grain, so corrections to past slots update rows instead of duplicating them. At the current size (≈130k rows) a full rebuild is as fast; the staging view still scans every revision in RAW.
-- Source freshness on RAW `loaded_at`: warn after 2 days, error after 3. Installed capacity (yearly) is excluded.
-
-## Findings
-
-**1. Price profile (PT).** Between 2023 and 2025 the midday price halved (13h: 65.8 → 33.4 EUR/MWh) while the evening peak fell 9% (19h: 119.4 → 109.0). The daily spread grew from ≈55 to ≈76 EUR/MWh. In the 13h slot, negative prices first appear in 2024 (minimum −2 EUR/MWh in Spain) and reach −15 in 2025.
-
-**2. Renewables (PT).** Renewables produce 55–81% of generation depending on the month, two thirds to three quarters over a year. Hydro makes rainfall the main driver: 2024 was the highest year (94% of consumption in March 2024). Portugal is a net exporter in wet winters and springs and imports 0.9–1.3 TWh/month in summer.
-
-**3. PT–ES interconnection.** The share of hours with different PT and ES prices rose from 5.3% (2023) to 10.7% (2025) and 14.0% (2026 to November). In most split hours Portugal is the dearer side (imports limited by capacity). The average difference in split hours fell from 22.1 to 2.2 EUR/MWh. Portugal imports about 10 TWh/year net.
-
-**Cross-check.** Net imports from the balance (load + pumping − generation) match the measured PT–ES flows within 0.1% for 2023–2025. Without pumping (3.7 TWh in 2023, 5.4 TWh in 2026 to November) the balance was 4–5 TWh/year short.
-
-## Tests
-
-- **Staging:** unique grain, not null on keys and measures, accepted resolutions.
-- **Marts:** unique keys, relationships from every fact to its dimensions, value ranges.
-- **Singular:** prices within the SDAC harmonised limits (−600 to +5,000 EUR/MWh); every local day of `fact_price` fully covered (DST-aware); `fact_price` row counts equal staging.
-
-## CI
-
-GitHub Actions runs `dbt build` (every model and test) on each push and pull request, against DuckDB, with four days of generated Portugal and Spain data ([transform/ci/make_fixtures.py](transform/ci/make_fixtures.py)). The sample includes the cases the models must handle: a superseded revision, Spanish intraday prices, 15-minute and hourly data, pumping, price splits. No warehouse credentials are needed. Functions that differ between Snowflake and DuckDB go through macros in [transform/macros/cross_db.sql](transform/macros/cross_db.sql).
-
-On `main`, a second job publishes the dbt docs to GitHub Pages.
-
-## Cost
-
-| Item | Measured |
-|---|---|
-| Build day (setup, 7 GB backfill load, all dbt development) | 1.17 credits (X-Small) |
-| Daily run (07:00 load task) | 0.043 credits (≈1.3 credits/month) |
-| Storage, database `ENTSOE` | 1.24 GB |
-
-Warehouse X-Small with 60 s auto-suspend; resource monitor at 30 credits/month (notify at 50% and 80%, suspend at 100%).
-
-## Limitations
-
-- **Recent months not settled.** From June 2026 the balance exceeds the measured flows by up to ≈6%, growing with recency; most likely provisional load and generation data still being revised.
-- **Small source gaps.** ES load is missing 150 quarter-hours since 2023; PT–ES 15-minute flows are missing 3.
-- **Daily snapshots.** Corrections published and replaced within the same day are not captured.
-- **Cross-region reads.** Snowflake runs in eu-west-3 and the bucket in eu-west-1 (≈0.02 USD/GB transferred).
-- **CI runs on sample data.** It proves the code builds and the logic passes every test; data quality is checked by the daily build on Snowflake.
-
-## Repository layout
-
-```
-.github/workflows/        CI: dbt build on DuckDB, docs to GitHub Pages
-ingestion/file_library/   Lambda handler and deploy script
-infra/                    IAM policies, Snowflake setup and load SQL, setup guide
-transform/                dbt project (models, macros, seeds, tests)
-transform/ci/             DuckDB profile and sample data generator
-```
-
-## Running dbt
-
-Requires `~/.dbt/profiles.yml` with a Snowflake key-pair profile named `entsoe` (see [infra/README.md](infra/README.md)).
-
-```bash
-cd transform
-uv run dbt deps
-uv run dbt seed
-uv run dbt build
-uv run dbt source freshness
-```
-
-Same build on DuckDB, without credentials (what CI runs):
-
-```bash
-cd transform
-uv run python ci/make_fixtures.py
-uv run dbt build --profiles-dir ci
-```
+- [ADR 0001](docs/adr/0001-s3-source-of-truth-volume-landing-zone.md): S3 stays the source of truth; core files are copied to a Databricks Volume as landing zone, because Databricks Free Edition cannot read an S3 bucket the project owns.
