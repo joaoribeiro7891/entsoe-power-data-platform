@@ -1,6 +1,6 @@
 # infra
 
-One-time setup for the File Library ingestion: a daily Lambda that copies new ENTSO-E File Library files into an immutable S3 raw bucket, with an email alert when a run fails (sections 1–6), and the Snowflake warehouse that reads them (section 7).
+One-time setup for the File Library ingestion: a daily Lambda that copies new ENTSO-E File Library files into an immutable S3 raw bucket, with an email alert when a run fails.
 
 ```
 EventBridge (daily 06:00 UTC) ──► Lambda: entsoe-file-library-ingest ──► S3: raw/file_library/...
@@ -95,112 +95,6 @@ aws cloudwatch set-alarm-state --alarm-name entsoe-file-library-ingest-errors --
 ```
 
 This alarm catches runs that fail, not runs that never happen (for example a broken schedule).
-
-## 7. Snowflake
-
-[snowflake/setup.sql](snowflake/setup.sql) creates the warehouse, the `ENTSOE` database with its `RAW`, `STAGING` and `MARTS` schemas, a monthly credit limit, the `ENTSOE_SERVICE` role, the `ENTSOE_SVC` service user (for dbt and loads), read-only access to the raw bucket, the CSV file format, and email alerts for failed loads. The `raw_*.sql` files and `load_file_library.sql` then create the tables and the daily load.
-
-```
-Snowflake ──(storage integration ENTSOE_S3)──► IAM role entsoe-snowflake-s3 ──(read only)──► S3 raw/file_library/
-```
-
-Run it in a Snowsight worksheet, section by section, together with the steps below. The Snowflake account is in `eu-west-3` and the bucket in `eu-west-1`, so loads pay a small cross-region transfer fee (about 0.02 USD/GB).
-
-### Service user key
-
-`ENTSOE_SVC` is a `TYPE = SERVICE` user: no password, key-pair login only. Generate the keys outside the repo (OpenSSL ships with Git for Windows):
-
-```powershell
-Set-Alias openssl "C:\Program Files\Git\mingw64\bin\openssl.exe"
-New-Item -ItemType Directory -Force "$HOME\.snowflake" | Out-Null
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$HOME\.snowflake\entsoe_svc_key.p8"
-openssl pkey -in "$HOME\.snowflake\entsoe_svc_key.p8" -pubout -out "$HOME\.snowflake\entsoe_svc_key.pub"
-(Get-Content "$HOME\.snowflake\entsoe_svc_key.pub" | Where-Object { $_ -notmatch "-----" }) -join "" | Set-Clipboard
-```
-
-Then, in the worksheet only (the key is not part of `setup.sql`, because it gets rotated):
-
-```sql
-ALTER USER ENTSOE_SVC SET RSA_PUBLIC_KEY = '<paste>';
-DESC USER ENTSOE_SVC;   -- RSA_PUBLIC_KEY_FP should start with SHA256:
-```
-
-### S3 access
-
-Snowflake reads the bucket by assuming an IAM role. The role can only list and read `raw/file_library/` ([iam/snowflake-s3-policy.json](iam/snowflake-s3-policy.json)). Its trust ([iam/snowflake-s3-trust.json](iam/snowflake-s3-trust.json)) lets in only your Snowflake integration, identified by an AWS user ARN and an external ID that Snowflake shows only after the integration exists. So the setup goes back and forth:
-
-1. Create the role with a temporary trust (your own account, a dummy external ID):
-
-   ```powershell
-   (Get-Content infra/iam/snowflake-s3-trust.json -Raw) -replace '<SNOWFLAKE_IAM_USER_ARN>', "arn:aws:iam::${AccountId}:root" -replace '<SNOWFLAKE_EXTERNAL_ID>', '0000' | Set-Content "$env:TEMP\snowflake-trust.json" -Encoding ascii
-   aws iam create-role --role-name entsoe-snowflake-s3 --assume-role-policy-document "file://$env:TEMP\snowflake-trust.json"
-   aws iam put-role-policy --role-name entsoe-snowflake-s3 --policy-name snowflake-s3-read --policy-document file://infra/iam/snowflake-s3-policy.json
-   ```
-
-2. Run section 5 of `setup.sql` with the role's ARN in place of `<ROLE_ARN>`. From `DESC INTEGRATION ENTSOE_S3`, copy `STORAGE_AWS_IAM_USER_ARN` (ends in `:user/...`, not your role) and `STORAGE_AWS_EXTERNAL_ID`.
-
-3. Replace the temporary trust with Snowflake's identity:
-
-   ```powershell
-   $SfUserArn = "<STORAGE_AWS_IAM_USER_ARN>"
-   $SfExternalId = "<STORAGE_AWS_EXTERNAL_ID>"
-   (Get-Content infra/iam/snowflake-s3-trust.json -Raw) -replace '<SNOWFLAKE_IAM_USER_ARN>', $SfUserArn -replace '<SNOWFLAKE_EXTERNAL_ID>', $SfExternalId | Set-Content "$env:TEMP\snowflake-trust.json" -Encoding ascii
-   aws iam update-assume-role-policy --role-name entsoe-snowflake-s3 --policy-document "file://$env:TEMP\snowflake-trust.json"
-   Remove-Item "$env:TEMP\snowflake-trust.json"
-   ```
-
-4. Run section 6 of `setup.sql`. `LIST @ENTSOE.RAW.FILE_LIBRARY_STAGE;` should show the files. An `sts:AssumeRole` error means the trust doesn't match the integration yet; IAM can also take a few seconds to apply a change.
-
-Don't recreate the integration with `CREATE OR REPLACE`: that generates a new external ID, and step 3 has to be repeated.
-
-### Task failure alerts
-
-A failed Snowflake load emails you through the same SNS topic as the Lambda alarm. It's the same back-and-forth as the S3 access, with a role that can only publish to that topic ([iam/snowflake-sns-policy.json](iam/snowflake-sns-policy.json)) and the same trust template:
-
-```
-Task fails ──► ENTSOE_ALERTS (notification integration) ──► IAM role entsoe-snowflake-sns ──► SNS entsoe-pipeline-alerts ──► email
-```
-
-1. Create the role with a temporary trust:
-
-   ```powershell
-   (Get-Content infra/iam/snowflake-s3-trust.json -Raw) -replace '<SNOWFLAKE_IAM_USER_ARN>', "arn:aws:iam::${AccountId}:root" -replace '<SNOWFLAKE_EXTERNAL_ID>', '0000' | Set-Content "$env:TEMP\snowflake-trust.json" -Encoding ascii
-   aws iam create-role --role-name entsoe-snowflake-sns --assume-role-policy-document "file://$env:TEMP\snowflake-trust.json"
-   aws iam put-role-policy --role-name entsoe-snowflake-sns --policy-name snowflake-sns-publish --policy-document file://infra/iam/snowflake-sns-policy.json
-   ```
-
-2. Run section 9 of `setup.sql` with the topic ARN (`arn:aws:sns:eu-west-1:<account>:entsoe-pipeline-alerts`) and the role ARN in place of the placeholders. From `DESC NOTIFICATION INTEGRATION ENTSOE_ALERTS`, copy `SF_AWS_IAM_USER_ARN` and `SF_AWS_EXTERNAL_ID`.
-
-3. Update the trust as in step 3 of the S3 access, with those two values and `--role-name entsoe-snowflake-sns`.
-
-### Loading the raw tables
-
-Each `raw_*.sql` file creates one `RAW` table: the CSV columns as `VARCHAR` (staging casts them), plus `file_name`, `updated_at` (the revision, from the S3 folder) and `loaded_at`. Run each once.
-
-[snowflake/load_file_library.sql](snowflake/load_file_library.sql) creates the `LOAD_FILE_LIBRARY()` procedure, which holds the `COPY` for every dataset, and the `LOAD_FILE_LIBRARY_DAILY` task, which calls it every day at 07:00 UTC with `ERROR_INTEGRATION = ENTSOE_ALERTS`. Run it after the alerts are set up, because the task refers to the integration. Rerun it after changing the procedure.
-
-```
-06:00  EventBridge ──► Lambda ──► S3 raw/file_library/
-07:00  Snowflake task ──► LOAD_FILE_LIBRARY() ──► RAW tables (new files only)
-```
-
-07:00 leaves room for the Lambda's worst case: 3 attempts of 15 minutes plus the retry waits end by 06:48. `COPY` only loads files it hasn't loaded before, so a file that lands late is loaded the next day, and rerunning the load is safe.
-
-```sql
-CALL ENTSOE.RAW.LOAD_FILE_LIBRARY();   -- manual run
-SELECT scheduled_time, state, error_message
-FROM TABLE(ENTSOE.INFORMATION_SCHEMA.TASK_HISTORY(TASK_NAME => 'LOAD_FILE_LIBRARY_DAILY'))
-ORDER BY scheduled_time DESC;          -- recent runs
-```
-
-To test the alert, make a task that always fails, run it once, then drop it:
-
-```sql
-USE ROLE ENTSOE_SERVICE;
-CREATE OR REPLACE TASK ENTSOE.RAW.TEST_ALERT WAREHOUSE = ENTSOE_WH ERROR_INTEGRATION = ENTSOE_ALERTS AS SELECT 1/0;
-EXECUTE TASK ENTSOE.RAW.TEST_ALERT;   -- an email should arrive within a few minutes
-DROP TASK ENTSOE.RAW.TEST_ALERT;
-```
 
 ## Updating the code
 
