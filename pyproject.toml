@@ -20,4 +20,5 @@ dev = [
 explore = [
     "duckdb>=2.0.1",
     "ipykernel>=7.4.0",
+    "pandas>=3.1.2",
 ]
